@@ -58,7 +58,8 @@ async function broadcast(b) {
   }
   await tg('sendMessage', { chat_id: env.ADMIN_CHAT_ID, text: `📣 Xabar yuborildi: ${ok} ta yetib bordi, ${fail} ta bormadi.` });
 }
-const WELCOME = 'Mazali burgerlar bir bosishda!\n\nMenyuni oching, sevimli taomingizni tanlang va buyurtma bering.';
+const WELCOME = 'Yumshoq bulochka, sershira kotlet va erigan pishloq. Bir tishlam, va to‘xtash qiyin.' + '\n\n' + 'Menyuni oching va sevimli burgeringizni tanlang.';
+const WELCOME_PHOTO = 'https://images.unsplash.com/photo-1542574271-7f3b92e6c821?fm=jpg&q=80&w=1280&auto=format&fit=crop';  // Unsplash License (free to use)
 const unit = (p, i) => p.price + (i.size === 'Large' ? p.large_add : i.size === 'X Large' ? p.xl_add : 0) + (i.cheese ? p.cheese_add : 0) + (i.patty ? p.patty_add : 0) + (i.bacon ? p.bacon_add : 0);
 
 /* ---- http ---- */
@@ -96,8 +97,10 @@ async function api(req, res, u) {
     if (m && m.chat && m.chat.type === 'private' && String(m.text || '').startsWith('/start')) {
       await q(`INSERT INTO subscribers(chat_id,name,created_at) VALUES($1,$2,$3) ON CONFLICT (chat_id) DO UPDATE SET blocked=0,name=$2`, [m.chat.id, String(m.from?.first_name || '').slice(0, 80), Date.now()]);
       const kb = openBtn('Zakaz qilish'), url = appUrl();
-      const r = url ? await tg('sendPhoto', { chat_id: m.chat.id, photo: url + '/welcome.png', caption: WELCOME, reply_markup: kb }) : { ok: false };
-      if (!r.ok) await tg('sendMessage', { chat_id: m.chat.id, text: WELCOME, reply_markup: kb });
+      const pics = [env.WELCOME_IMAGE, url && url + '/image.png', WELCOME_PHOTO, url && url + '/welcome.png'].filter(Boolean);   // your image -> Unsplash photo -> drawn banner -> text only
+      let sent = false;
+      for (const photo of pics) { const r = await tg('sendPhoto', { chat_id: m.chat.id, photo, caption: WELCOME, reply_markup: kb }); if (r.ok) { sent = true; break; } }
+      if (!sent) await tg('sendMessage', { chat_id: m.chat.id, text: WELCOME, reply_markup: kb });
       return send(res, { ok: true });
     }
     const cb = up.callback_query;
@@ -156,8 +159,8 @@ http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   try {
     if (u.pathname.startsWith('/api/')) return await api(req, res, u);
-    if (u.pathname === '/welcome.png') {
-      const f = [path.join(__dirname, 'public', 'welcome.png'), path.join(__dirname, 'welcome.png')].find(x => fs.existsSync(x));
+    if (u.pathname === '/welcome.png' || u.pathname === '/image.png') {
+      const n = u.pathname.slice(1), f = [path.join(__dirname, 'public', n), path.join(__dirname, n)].find(x => fs.existsSync(x));
       if (!f) { res.writeHead(404); return res.end(); }
       res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'public, max-age=3600' });
       return fs.createReadStream(f).on('error', () => res.end()).pipe(res);
