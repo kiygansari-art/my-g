@@ -4,7 +4,7 @@
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto');
 const { Pool, types } = require('pg');
 types.setTypeParser(20, Number);                       // BIGINT -> number
-const env = process.env, CUR = '$', PORT = env.PORT || 3000;
+const env = process.env, CUR = env.CURRENCY || '$', PORT = env.PORT || 3000;
 const pool = new Pool({ connectionString: env.DATABASE_URL, ssl: env.DATABASE_URL && !/localhost|\.internal/.test(env.DATABASE_URL) ? { rejectUnauthorized: false } : false });
 const q = (s, p = []) => pool.query(s, p);
 const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
@@ -13,10 +13,11 @@ async function init() {
   await q(`CREATE TABLE IF NOT EXISTS products(id SERIAL PRIMARY KEY,name TEXT NOT NULL,category TEXT NOT NULL,price DOUBLE PRECISION NOT NULL,description TEXT DEFAULT '',tag TEXT DEFAULT '',image TEXT DEFAULT '',rating DOUBLE PRECISION,reviews INTEGER,offer INTEGER DEFAULT 0,large_add DOUBLE PRECISION DEFAULT 0,xl_add DOUBLE PRECISION DEFAULT 0,cheese_add DOUBLE PRECISION DEFAULT 0,patty_add DOUBLE PRECISION DEFAULT 0,bacon_add DOUBLE PRECISION DEFAULT 0,active INTEGER DEFAULT 1)`);
   await q(`CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,name TEXT,phone TEXT,address TEXT,note TEXT,items TEXT,total DOUBLE PRECISION,status TEXT DEFAULT 'pending',created_at BIGINT,decided_at BIGINT)`);
   await q(`CREATE TABLE IF NOT EXISTS subscribers(chat_id BIGINT PRIMARY KEY,name TEXT,created_at BIGINT,blocked INTEGER DEFAULT 0)`);
-  if (!(await q('SELECT COUNT(*) n FROM products')).rows[0].n) {
-    await q(`INSERT INTO products(name,category,price) VALUES('Cheese Burger','Burger',5.49)`);
-    await q(`INSERT INTO products(name,category,price,description,tag,rating,reviews) VALUES('Spicy Chicken Burger','Burger',6.49,'Crispy spicy chicken patty with fresh lettuce, tomato, onion and our special sauce.','Spicy',4.8,120)`);
-  }
+  await q(`CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT)`);
+  await q(`CREATE TABLE IF NOT EXISTS promos(code TEXT PRIMARY KEY,percent DOUBLE PRECISION NOT NULL,active INTEGER DEFAULT 1)`);
+  await q(`CREATE TABLE IF NOT EXISTS reviews(id SERIAL PRIMARY KEY,order_id TEXT UNIQUE,name TEXT,rating INTEGER,text TEXT,created_at BIGINT)`);
+  await q(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_fee DOUBLE PRECISION DEFAULT 0, ADD COLUMN IF NOT EXISTS discount DOUBLE PRECISION DEFAULT 0, ADD COLUMN IF NOT EXISTS promo TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS payment TEXT DEFAULT 'cash', ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS stage TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS stage_at BIGINT, ADD COLUMN IF NOT EXISTS eta TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS courier TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS courier_phone TEXT DEFAULT ''`);
+  if (!(await q('SELECT COUNT(*) n FROM products')).rows[0].n) await seed();
 }
 
 /* ---- auth ---- */
@@ -28,11 +29,11 @@ const isAdmin = req => { const [e, s] = (req.headers.authorization || '').replac
 /* ---- telegram ---- */
 const tg = (method, body) => fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(r => r.json()).catch(() => ({}));
 function orderText(o) {
-  const items = JSON.parse(o.items).map(i => `• ${esc(i.name)} (${i.size}${i.cheese ? ', cheese' : ''}${i.patty ? ', extra patty' : ''}${i.bacon ? ', bacon' : ''}) × ${i.qty} = ${CUR}${(i.unit * i.qty).toFixed(2)}`).join('\n');
-  return `<b>Order #${o.id}</b>\n${items}\n\n<b>Total: ${CUR}${(+o.total).toFixed(2)}</b>\n👤 ${esc(o.name)}\n📞 ${esc(o.phone)}\n📍 ${esc(o.address)}${o.note ? `\n💬 ${esc(o.note)}` : ''}`;
+  const items = JSON.parse(o.items).map(i => `• ${esc(i.name)} × ${i.qty} = ${CUR}${(i.unit * i.qty).toFixed(2)}`).join('\n');
+  return `<b>Order #${o.id}</b>\n${items}\n\n<b>Total: ${CUR}${(+o.total).toFixed(2)}</b>\n👤 ${esc(o.name)}\n📞 ${esc(o.phone)}\n📍 ${esc(o.address)}${o.lat ? `\n🗺 https://maps.google.com/?q=${o.lat},${o.lng}` : ''}\n💳 ${o.payment === 'card' ? 'Karta' : 'Naqd'}${+o.delivery_fee ? `\n🚚 ${CUR}${(+o.delivery_fee).toFixed(2)}` : ''}${+o.discount ? `\n🏷 -${CUR}${(+o.discount).toFixed(2)} (${esc(o.promo)})` : ''}${o.note ? `\n💬 ${esc(o.note)}` : ''}`;
 }
 async function decide(id, status) {
-  const r = await q(`UPDATE orders SET status=$1,decided_at=$2 WHERE id=$3 AND status='pending'`, [status, Date.now(), id]);
+  const r = await q(`UPDATE orders SET status=$1,decided_at=$2,stage=CASE WHEN $1::text='approved' THEN 'confirmed' ELSE '' END,stage_at=$2 WHERE id=$3 AND status='pending'`, [status, Date.now(), id]);
   if (!r.rowCount) return false;                         // already decided -> never send twice
   if (status === 'approved') {
     const o = (await q('SELECT * FROM orders WHERE id=$1', [id])).rows[0];
@@ -60,6 +61,29 @@ async function broadcast(b) {
 }
 const WELCOME = 'Yumshoq bulochka, sershira kotlet va erigan pishloq. Bir tishlam, va to‘xtash qiyin.' + '\n\n' + 'Menyuni oching va sevimli burgeringizni tanlang.';
 const WELCOME_PHOTO = 'https://images.unsplash.com/photo-1542574271-7f3b92e6c821?fm=jpg&q=80&w=1280&auto=format&fit=crop';  // Unsplash License (free to use)
+const SET_KEYS = ['name', 'address', 'phone', 'hours', 'lat', 'lng', 'fee', 'free_over', 'card', 'card_holder', 'tg'];
+const getSet = async () => Object.fromEntries((await q('SELECT k,v FROM settings')).rows.map(r => [r.k, r.v]));
+const SEED = [
+  ['Burgerlar','Chicken Burger','burger1','Tovuq kotleti, tuzlangan bodring, pomidor va sous.'],
+  ['Burgerlar','Cheese Chicken Burger','burger2','Tovuq kotleti, pishloq, salat bargi va pomidor.'],
+  ['Burgerlar','Chicken Sub','sub','Tovuq kotleti, karam, pomidor va tuzlangan bodring.'],
+  ['Pitsa','Pitsa Salami','pizza1','Salami, qo‘ziqorin, zaytun va bolgar qalampiri.'],
+  ['Pitsa','Pitsa Mol go‘shtli','pizza2','Mol go‘shti, pomidor, zaytun va bolgar qalampiri.'],
+  ['Tovuq','Tovuq strips','chicken',''],
+  ['Snacklar','Fri (katta)','fries1',''],['Snacklar','Fri (kichik)','fries2',''],['Snacklar','Snack box','snack',''],
+  ['Setlar','Katta set','set','Burgerlar, fri, pitsa va ichimlik.'],['Setlar','Burger kombo','combo','Burger, tovuq qanoti va ichimlik.'],
+  ['Ichimliklar','Santal suvi 1L','water',''],
+  ['Desertlar','Shokoladli desert','dessert1',''],['Desertlar','Kokosli desert','dessert2',''],['Desertlar','Gonkong vafli','waffle','Muzqaymoq va banan bilan.'],
+];
+async function seed() {                                  // narxlar 0: admin o'zi belgilaydi (narxsiz mahsulot sotilmaydi)
+  let n = 0;
+  for (const [c, name, img, d] of SEED) {
+    const image = `/img/${img}.jpg`;
+    if ((await q('SELECT 1 FROM products WHERE image=$1', [image])).rowCount) continue;
+    await q('INSERT INTO products(name,category,price,description,image) VALUES($1,$2,0,$3,$4)', [name, c, d, image]); n++;
+  }
+  return n;
+}
 const unit = (p, i) => p.price + (i.size === 'Large' ? p.large_add : i.size === 'X Large' ? p.xl_add : 0) + (i.cheese ? p.cheese_add : 0) + (i.patty ? p.patty_add : 0) + (i.bacon ? p.bacon_add : 0);
 
 /* ---- http ---- */
@@ -69,7 +93,21 @@ const HTML = [path.join(__dirname, 'public', 'index.html'), path.join(__dirname,
 
 async function api(req, res, u) {
   const p = u.pathname, M = req.method;
-  if (p === '/api/menu') return send(res, { products: (await q('SELECT * FROM products WHERE active=1 ORDER BY id')).rows, currency: CUR });
+  if (p === '/api/menu') {
+    const rv = (await q('SELECT COALESCE(AVG(rating),0) avg, COUNT(*) n FROM reviews')).rows[0];
+    return send(res, { products: (await q('SELECT * FROM products WHERE active=1 ORDER BY id')).rows, currency: CUR, settings: await getSet(), rev: { avg: Math.round(rv.avg * 10) / 10, count: rv.n } });
+  }
+  if (p === '/api/promo' && M === 'POST') {
+    const b = await readBody(req), r = (await q('SELECT code,percent FROM promos WHERE code=$1 AND active=1', [String(b.code || '').trim().toUpperCase()])).rows[0];
+    return r ? send(res, r) : send(res, { error: 'not found' }, 404);
+  }
+  if (p === '/api/reviews') return send(res, { list: (await q('SELECT name,rating,text,created_at FROM reviews ORDER BY id DESC LIMIT 30')).rows });
+  if (p === '/api/review' && M === 'POST') {
+    const b = await readBody(req), o = (await q(`SELECT name FROM orders WHERE id=$1 AND status='approved'`, [String(b.order || '')])).rows[0];
+    if (!o) return send(res, { error: 'order' }, 400);
+    const r = await q('INSERT INTO reviews(order_id,name,rating,text,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT (order_id) DO NOTHING', [b.order, o.name, Math.min(5, Math.max(1, Math.floor(+b.rating || 5))), String(b.text || '').slice(0, 300), Date.now()]);
+    return send(res, { ok: !!r.rowCount }, r.rowCount ? 200 : 409);
+  }
   if (p === '/api/order' && M === 'POST') {
     const b = await readBody(req);
     const name = String(b.name || '').trim().slice(0, 80), phone = String(b.phone || '').trim().slice(0, 30), address = String(b.address || '').trim().slice(0, 300);
@@ -78,18 +116,23 @@ async function api(req, res, u) {
     const items = []; let total = 0;
     for (const i of b.items) {
       const pr = map[i.pid], qty = Math.floor(+i.qty);
-      if (!pr || !(qty > 0 && qty <= 50)) return send(res, { error: 'invalid item' }, 400);
+      if (!pr || !(pr.price > 0) || !(qty > 0 && qty <= 50)) return send(res, { error: 'invalid item' }, 400);
       const it = { pid: pr.id, name: pr.name, size: ['Regular', 'Large', 'X Large'].includes(i.size) ? i.size : 'Regular', cheese: !!i.cheese, patty: !!i.patty, bacon: !!i.bacon, qty };
       it.unit = unit(pr, it); total += it.unit * qty; items.push(it);
     }
-    const o = { id: crypto.randomUUID().slice(0, 8).toUpperCase(), name, phone, address, note: String(b.note || '').slice(0, 300), items: JSON.stringify(items), total, created_at: Date.now() };
-    await q('INSERT INTO orders(id,name,phone,address,note,items,total,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)', [o.id, o.name, o.phone, o.address, o.note, o.items, o.total, o.created_at]);
+    const set = await getSet(); let discount = 0, promo = '';
+    if (b.promo) { const pr = (await q('SELECT code,percent FROM promos WHERE code=$1 AND active=1', [String(b.promo).trim().toUpperCase()])).rows[0]; if (pr) { discount = total * pr.percent / 100; promo = pr.code; } }
+    const fee = (+set.free_over > 0 && total - discount >= +set.free_over) ? 0 : (+set.fee || 0);
+    total = total - discount + fee;
+    const lat = Number.isFinite(+b.lat) && b.lat !== '' && b.lat != null ? +b.lat : null, lng = lat != null && Number.isFinite(+b.lng) ? +b.lng : null;
+    const o = { id: crypto.randomUUID().slice(0, 8).toUpperCase(), name, phone, address, note: String(b.note || '').slice(0, 300), items: JSON.stringify(items), total, delivery_fee: fee, discount, promo, payment: b.payment === 'card' ? 'card' : 'cash', lat, lng, created_at: Date.now() };
+    await q('INSERT INTO orders(id,name,phone,address,note,items,total,created_at,delivery_fee,discount,promo,payment,lat,lng) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)', [o.id, o.name, o.phone, o.address, o.note, o.items, o.total, o.created_at, o.delivery_fee, o.discount, o.promo, o.payment, o.lat, o.lng]);
     await tg('sendMessage', { chat_id: env.ADMIN_CHAT_ID, text: '🆕 ' + orderText(o), parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: '✅ Tasdiqlash', callback_data: 'ok:' + o.id }, { text: '❌ Rad etish', callback_data: 'no:' + o.id }]] } });
     return send(res, { id: o.id, total });
   }
   if (p === '/api/order' && M === 'GET') {
     const ids = (u.searchParams.get('id') || '').split(',').slice(0, 30);
-    return send(res, (await q('SELECT id,status,total,created_at,items FROM orders WHERE id = ANY($1)', [ids])).rows);
+    return send(res, (await q('SELECT id,status,stage,stage_at,eta,courier,courier_phone,total,delivery_fee,discount,created_at,items,lat,lng FROM orders WHERE id = ANY($1)', [ids])).rows);
   }
   if (p.startsWith('/api/tg/')) {
     if (!env.WEBHOOK_SECRET || !same(p.slice(8), env.WEBHOOK_SECRET)) return send(res, {}, 403);
@@ -145,6 +188,47 @@ async function api(req, res, u) {
       broadcast({ text, image: String(b.image || '').trim(), button: String(b.button || '').trim().slice(0, 40) }).catch(e => console.error(e));
       return send(res, { queued: n });
     }
+    if (p === '/api/admin/order/stage' && M === 'POST') {
+      const b = await readBody(req);
+      if (!['preparing', 'delivering', 'delivered'].includes(b.stage)) return send(res, { error: 'bad stage' }, 400);
+      const r = await q(`UPDATE orders SET stage=$1,stage_at=$2,eta=COALESCE(NULLIF($3,''),eta),courier=COALESCE(NULLIF($4,''),courier),courier_phone=COALESCE(NULLIF($5,''),courier_phone) WHERE id=$6 AND status='approved'`, [b.stage, Date.now(), String(b.eta || '').slice(0, 20), String(b.courier || '').slice(0, 60), String(b.courier_phone || '').slice(0, 30), String(b.id)]);
+      return send(res, { changed: r.rowCount });
+    }
+    if (p === '/api/admin/settings' && M === 'GET') return send(res, await getSet());
+    if (p === '/api/admin/settings' && M === 'POST') {
+      const b = await readBody(req);
+      for (const k of SET_KEYS) if (k in b) await q('INSERT INTO settings(k,v) VALUES($1,$2) ON CONFLICT (k) DO UPDATE SET v=$2', [k, String(b[k]).slice(0, 300)]);
+      return send(res, { ok: true });
+    }
+    if (p === '/api/admin/promos' && M === 'GET') return send(res, (await q('SELECT * FROM promos ORDER BY code')).rows);
+    if (p === '/api/admin/promo' && M === 'POST') {
+      const b = await readBody(req), code = String(b.code || '').trim().toUpperCase().slice(0, 30), pc = +b.percent;
+      if (!code || !(pc > 0 && pc <= 100)) return send(res, { error: 'invalid' }, 400);
+      await q('INSERT INTO promos(code,percent,active) VALUES($1,$2,$3) ON CONFLICT (code) DO UPDATE SET percent=$2,active=$3', [code, pc, b.active === 0 ? 0 : 1]);
+      return send(res, { ok: true });
+    }
+    if (p === '/api/admin/promo' && M === 'DELETE') { await q('DELETE FROM promos WHERE code=$1', [u.searchParams.get('code')]); return send(res, { ok: true }); }
+    if (p === '/api/admin/seed' && M === 'POST') return send(res, { added: await seed() });
+    if (p === '/api/admin/dashboard') {
+      const off = (+env.TZ_OFFSET_H || 5) * 36e5, dk = t => Math.floor((t + off) / 864e5), today = dk(Date.now());
+      const rows = (await q('SELECT items,total,status,created_at FROM orders WHERE created_at>=$1', [Date.now() - 31 * 864e5])).rows;
+      const cat = Object.fromEntries((await q('SELECT id,category FROM products')).rows.map(x => [x.id, x.category]));
+      const days = Array.from({ length: 7 }, (_, i) => ({ k: today - 6 + i, sum: 0 }));
+      let tn = 0, mn = 0, ms = 0, ts = 0; const cats = {}, top = {};
+      for (const r of rows) {
+        const k = dk(r.created_at), ok = r.status === 'approved';
+        if (k === today) { tn++; if (ok) ts += r.total; }
+        if (!ok) continue;
+        mn++; ms += r.total; const d = days.find(x => x.k === k); if (d) d.sum += r.total;
+        for (const it of JSON.parse(r.items)) {
+          const c = cat[it.pid] || 'Boshqa', v = it.unit * it.qty; cats[c] = (cats[c] || 0) + v;
+          const t = top[it.name] || (top[it.name] = { qty: 0, sum: 0 }); t.qty += it.qty; t.sum += v;
+        }
+      }
+      const pend = (await q(`SELECT COUNT(*) n FROM orders WHERE status='pending'`)).rows[0].n;
+      const subs = (await q('SELECT COUNT(*) n FROM subscribers WHERE blocked=0')).rows[0].n;
+      return send(res, { today: { n: tn, sum: ts }, month: { n: mn, sum: ms }, pending: pend, subs, days, cats: Object.entries(cats).map(([name, sum]) => ({ name, sum })).sort((a, b) => b.sum - a.sum), top: Object.entries(top).map(([name, v]) => ({ name, ...v })).sort((a, b) => b.qty - a.qty).slice(0, 5), currency: CUR });
+    }
     if (p === '/api/admin/stats') {
       const day = new Date(); day.setUTCHours(0, 0, 0, 0);
       const s = (await q(`SELECT status,COUNT(*) n,COALESCE(SUM(total),0) sum FROM orders GROUP BY status`)).rows;
@@ -159,6 +243,12 @@ http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   try {
     if (u.pathname.startsWith('/api/')) return await api(req, res, u);
+    if (u.pathname.startsWith('/img/')) {
+      const n = path.basename(u.pathname), f = path.join(__dirname, 'public', 'img', n), ct = { '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' }[path.extname(n)];
+      if (!ct || !fs.existsSync(f)) { res.writeHead(404); return res.end(); }
+      res.writeHead(200, { 'content-type': ct, 'cache-control': 'public, max-age=86400' });
+      return fs.createReadStream(f).on('error', () => res.end()).pipe(res);
+    }
     if (u.pathname === '/welcome.png' || u.pathname === '/image.png') {
       const n = u.pathname.slice(1), f = [path.join(__dirname, 'public', n), path.join(__dirname, n)].find(x => fs.existsSync(x));
       if (!f) { res.writeHead(404); return res.end(); }
