@@ -4,7 +4,7 @@
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto');
 const { Pool, types } = require('pg');
 types.setTypeParser(20, Number);                       // BIGINT -> number
-const env = process.env, CUR = env.CURRENCY || '$', PORT = env.PORT || 3000;
+const env = process.env, CUR = env.CURRENCY || 'UZS', PORT = env.PORT || 3000;
 const pool = new Pool({ connectionString: env.DATABASE_URL, ssl: env.DATABASE_URL && !/localhost|\.internal/.test(env.DATABASE_URL) ? { rejectUnauthorized: false } : false });
 const q = (s, p = []) => pool.query(s, p);
 const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
@@ -16,7 +16,7 @@ async function init() {
   await q(`CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT)`);
   await q(`CREATE TABLE IF NOT EXISTS promos(code TEXT PRIMARY KEY,percent DOUBLE PRECISION NOT NULL,active INTEGER DEFAULT 1)`);
   await q(`CREATE TABLE IF NOT EXISTS reviews(id SERIAL PRIMARY KEY,order_id TEXT UNIQUE,name TEXT,rating INTEGER,text TEXT,created_at BIGINT)`);
-  await q(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_fee DOUBLE PRECISION DEFAULT 0, ADD COLUMN IF NOT EXISTS discount DOUBLE PRECISION DEFAULT 0, ADD COLUMN IF NOT EXISTS promo TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS payment TEXT DEFAULT 'cash', ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS stage TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS stage_at BIGINT, ADD COLUMN IF NOT EXISTS eta TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS courier TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS courier_phone TEXT DEFAULT ''`);
+  await q(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_fee DOUBLE PRECISION DEFAULT 0, ADD COLUMN IF NOT EXISTS discount DOUBLE PRECISION DEFAULT 0, ADD COLUMN IF NOT EXISTS promo TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS payment TEXT DEFAULT 'cash', ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS stage TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS stage_at BIGINT, ADD COLUMN IF NOT EXISTS eta TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS courier TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS courier_phone TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS tg_id BIGINT`);
   if (!(await q('SELECT COUNT(*) n FROM products')).rows[0].n) await seed();
 }
 
@@ -29,8 +29,8 @@ const isAdmin = req => { const [e, s] = (req.headers.authorization || '').replac
 /* ---- telegram ---- */
 const tg = (method, body) => fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(r => r.json()).catch(() => ({}));
 function orderText(o) {
-  const items = JSON.parse(o.items).map(i => `• ${esc(i.name)} × ${i.qty} = ${CUR}${(i.unit * i.qty).toFixed(2)}`).join('\n');
-  return `<b>Order #${o.id}</b>\n${items}\n\n<b>Total: ${CUR}${(+o.total).toFixed(2)}</b>\n👤 ${esc(o.name)}\n📞 ${esc(o.phone)}\n📍 ${esc(o.address)}${o.lat ? `\n🗺 https://maps.google.com/?q=${o.lat},${o.lng}` : ''}\n💳 ${o.payment === 'card' ? 'Karta' : 'Naqd'}${+o.delivery_fee ? `\n🚚 ${CUR}${(+o.delivery_fee).toFixed(2)}` : ''}${+o.discount ? `\n🏷 -${CUR}${(+o.discount).toFixed(2)} (${esc(o.promo)})` : ''}${o.note ? `\n💬 ${esc(o.note)}` : ''}`;
+  const items = JSON.parse(o.items).map(i => `• ${esc(i.name)} × ${i.qty} = ${fm(i.unit * i.qty)}`).join('\n');
+  return `<b>Order #${o.id}</b>\n${items}\n\n<b>Total: ${fm(+o.total)}</b>\n👤 ${esc(o.name)}\n📞 ${esc(o.phone)}\n📍 ${esc(o.address)}${o.lat ? `\n🗺 https://maps.google.com/?q=${o.lat},${o.lng}` : ''}\n💳 ${o.payment === 'card' ? 'Karta' : 'Naqd'}${+o.delivery_fee ? `\n🚚 ${fm(+o.delivery_fee)}` : ''}${+o.discount ? `\n🏷 -${fm(+o.discount)} (${esc(o.promo)})` : ''}${o.note ? `\n💬 ${esc(o.note)}` : ''}`;
 }
 async function decide(id, status) {
   const r = await q(`UPDATE orders SET status=$1,decided_at=$2,stage=CASE WHEN $1::text='approved' THEN 'confirmed' ELSE '' END,stage_at=$2 WHERE id=$3 AND status='pending'`, [status, Date.now(), id]);
@@ -43,6 +43,7 @@ async function decide(id, status) {
       await tg('sendMessage', { chat_id: env.ADMIN_CHAT_ID, text: `⚠️ #${id} guruhga yuborilmadi: ${g.description || 'noma‘lum xato'}\nGROUP_CHAT_ID: ${env.GROUP_CHAT_ID}` });
     }
   }
+  notify(id, status === 'approved' ? `✅ Buyurtma #${id} tasdiqlandi. Tez orada tayyorlaymiz!` : `❌ Buyurtma #${id} rad etildi. Savollar bo‘lsa biz bilan bog‘laning.`).catch(() => {});
   return true;
 }
 const appUrl = () => env.PUBLIC_URL || (env.RAILWAY_PUBLIC_DOMAIN && 'https://' + env.RAILWAY_PUBLIC_DOMAIN) || '';
@@ -61,7 +62,7 @@ async function broadcast(b) {
 }
 const WELCOME = 'Yumshoq bulochka, sershira kotlet va erigan pishloq. Bir tishlam, va to‘xtash qiyin.' + '\n\n' + 'Menyuni oching va sevimli burgeringizni tanlang.';
 const WELCOME_PHOTO = 'https://images.unsplash.com/photo-1542574271-7f3b92e6c821?fm=jpg&q=80&w=1280&auto=format&fit=crop';  // Unsplash License (free to use)
-const SET_KEYS = ['name', 'address', 'phone', 'hours', 'lat', 'lng', 'fee', 'free_over', 'card', 'card_holder', 'tg'];
+const SET_KEYS = ['name', 'address', 'phone', 'hours', 'lat', 'lng', 'fee', 'free_over', 'auto', 'closed', 'card', 'card_holder', 'tg'];
 const getSet = async () => Object.fromEntries((await q('SELECT k,v FROM settings')).rows.map(r => [r.k, r.v]));
 const SEED = [
   ['Burgerlar','Chicken Burger','burger1','Tovuq kotleti, tuzlangan bodring, pomidor va sous.'],
@@ -86,6 +87,14 @@ async function seed() {                                  // narxlar 0: admin o'z
 }
 const unit = (p, i) => p.price + (i.size === 'Large' ? p.large_add : i.size === 'X Large' ? p.xl_add : 0) + (i.cheese ? p.cheese_add : 0) + (i.patty ? p.patty_add : 0) + (i.bacon ? p.bacon_add : 0);
 
+const fm = n => CUR === '$' ? '$' + (+n).toFixed(2) : Math.round(n).toLocaleString('ru-RU') + ' ' + CUR;
+/* Telegram initData tekshiruvi (imzo) */
+const tgUser = req => { const raw = req.headers['x-tg-init']; if (!raw || !env.BOT_TOKEN) return null; try { const p = new URLSearchParams(raw), h = p.get('hash'); p.delete('hash'); const dcs = [...p.entries()].map(([k, v]) => k + '=' + v).sort().join('\n'); const key = crypto.createHmac('sha256', 'WebAppData').update(env.BOT_TOKEN).digest(); if (!h || !same(crypto.createHmac('sha256', key).update(dcs).digest('hex'), h)) return null; if (Date.now() / 1000 - +p.get('auth_date') > 7 * 86400) return null; return JSON.parse(p.get('user')); } catch { return null; } };
+/* oddiy rate-limit (IP bo'yicha) */
+const hits = new Map();
+const limited = (req, key, max, ms) => { const k = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim() + key, now = Date.now(), a = (hits.get(k) || []).filter(t => now - t < ms); a.push(now); hits.set(k, a); if (hits.size > 5000) hits.clear(); return a.length > max; };
+/* mijozga Telegramdan xabar */
+const notify = async (id, text) => { const o = (await q('SELECT tg_id FROM orders WHERE id=$1', [id])).rows[0]; if (o && o.tg_id) await tg('sendMessage', { chat_id: o.tg_id, text }); };
 /* ---- http ---- */
 const readBody = req => new Promise((ok, no) => { let b = ''; req.on('data', c => { b += c; if (b.length > 2e5) { req.destroy(); no(new Error('big')); } }); req.on('end', () => { try { ok(b ? JSON.parse(b) : {}); } catch (e) { no(e); } }); });
 const send = (res, d, s = 200) => { res.writeHead(s, { 'content-type': 'application/json' }); res.end(JSON.stringify(d)); };
@@ -98,6 +107,7 @@ async function api(req, res, u) {
     return send(res, { products: (await q('SELECT * FROM products WHERE active=1 ORDER BY id')).rows, currency: CUR, settings: await getSet(), rev: { avg: Math.round(rv.avg * 10) / 10, count: rv.n } });
   }
   if (p === '/api/promo' && M === 'POST') {
+    if (limited(req, 'p', 20, 600000)) return send(res, { error: 'rate' }, 429);
     const b = await readBody(req), r = (await q('SELECT code,percent FROM promos WHERE code=$1 AND active=1', [String(b.code || '').trim().toUpperCase()])).rows[0];
     return r ? send(res, r) : send(res, { error: 'not found' }, 404);
   }
@@ -109,6 +119,9 @@ async function api(req, res, u) {
     return send(res, { ok: !!r.rowCount }, r.rowCount ? 200 : 409);
   }
   if (p === '/api/order' && M === 'POST') {
+    if (limited(req, 'o', 8, 600000)) return send(res, { error: 'rate' }, 429);
+    const tu = tgUser(req); if (env.REQUIRE_TG === '1' && !tu) return send(res, { error: 'telegram' }, 403);
+    if ((await getSet()).closed === '1') return send(res, { error: 'closed' }, 403);
     const b = await readBody(req);
     const name = String(b.name || '').trim().slice(0, 80), phone = String(b.phone || '').trim().slice(0, 30), address = String(b.address || '').trim().slice(0, 300);
     if (!name || phone.replace(/\D/g, '').length < 7 || !address || !Array.isArray(b.items) || !b.items.length || b.items.length > 40) return send(res, { error: 'invalid' }, 400);
@@ -126,13 +139,14 @@ async function api(req, res, u) {
     total = total - discount + fee;
     const lat = Number.isFinite(+b.lat) && b.lat !== '' && b.lat != null ? +b.lat : null, lng = lat != null && Number.isFinite(+b.lng) ? +b.lng : null;
     const o = { id: crypto.randomUUID().slice(0, 8).toUpperCase(), name, phone, address, note: String(b.note || '').slice(0, 300), items: JSON.stringify(items), total, delivery_fee: fee, discount, promo, payment: b.payment === 'card' ? 'card' : 'cash', lat, lng, created_at: Date.now() };
-    await q('INSERT INTO orders(id,name,phone,address,note,items,total,created_at,delivery_fee,discount,promo,payment,lat,lng) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)', [o.id, o.name, o.phone, o.address, o.note, o.items, o.total, o.created_at, o.delivery_fee, o.discount, o.promo, o.payment, o.lat, o.lng]);
+    await q('INSERT INTO orders(id,name,phone,address,note,items,total,created_at,delivery_fee,discount,promo,payment,lat,lng,tg_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)', [o.id, o.name, o.phone, o.address, o.note, o.items, o.total, o.created_at, o.delivery_fee, o.discount, o.promo, o.payment, o.lat, o.lng, tu ? tu.id : null]);
     await tg('sendMessage', { chat_id: env.ADMIN_CHAT_ID, text: '🆕 ' + orderText(o), parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: '✅ Tasdiqlash', callback_data: 'ok:' + o.id }, { text: '❌ Rad etish', callback_data: 'no:' + o.id }]] } });
+    if (set.auto === '1') await decide(o.id, 'approved');   // avto-tasdiqlash
     return send(res, { id: o.id, total });
   }
   if (p === '/api/order' && M === 'GET') {
     const ids = (u.searchParams.get('id') || '').split(',').slice(0, 30);
-    return send(res, (await q('SELECT id,status,stage,stage_at,eta,courier,courier_phone,total,delivery_fee,discount,created_at,items,lat,lng FROM orders WHERE id = ANY($1)', [ids])).rows);
+    return send(res, (await q('SELECT id,status,stage,stage_at,eta,courier,courier_phone,total,delivery_fee,discount,created_at,items FROM orders WHERE id = ANY($1)', [ids])).rows);
   }
   if (p.startsWith('/api/tg/')) {
     if (!env.WEBHOOK_SECRET || !same(p.slice(8), env.WEBHOOK_SECRET)) return send(res, {}, 403);
@@ -157,6 +171,7 @@ async function api(req, res, u) {
     return send(res, { ok: true });
   }
   if (p === '/api/admin/login' && M === 'POST') {
+    if (limited(req, 'l', 10, 600000)) return send(res, { error: 'rate' }, 429);
     const { password } = await readBody(req);
     if (env.ADMIN_PASSWORD && same(String(password || ''), env.ADMIN_PASSWORD)) return send(res, { token: makeToken() });
     return send(res, { error: 'wrong password' }, 401);
@@ -192,6 +207,7 @@ async function api(req, res, u) {
       const b = await readBody(req);
       if (!['preparing', 'delivering', 'delivered'].includes(b.stage)) return send(res, { error: 'bad stage' }, 400);
       const r = await q(`UPDATE orders SET stage=$1,stage_at=$2,eta=COALESCE(NULLIF($3,''),eta),courier=COALESCE(NULLIF($4,''),courier),courier_phone=COALESCE(NULLIF($5,''),courier_phone) WHERE id=$6 AND status='approved'`, [b.stage, Date.now(), String(b.eta || '').slice(0, 20), String(b.courier || '').slice(0, 60), String(b.courier_phone || '').slice(0, 30), String(b.id)]);
+      if (r.rowCount) notify(String(b.id), { preparing: `👨‍🍳 #${b.id} tayyorlanmoqda`, delivering: `🚚 #${b.id} yo‘lda!${b.eta ? ' Taxminan ' + b.eta + ' daqiqa.' : ''}${b.courier ? ' Kuryer: ' + b.courier : ''}`, delivered: `🎉 #${b.id} yetkazildi. Yoqimli ishtaha! Ilovada baho qoldiring.` }[b.stage]).catch(() => {});
       return send(res, { changed: r.rowCount });
     }
     if (p === '/api/admin/settings' && M === 'GET') return send(res, await getSet());
