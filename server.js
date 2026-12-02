@@ -3,22 +3,56 @@
  * Railway sets PORT and RAILWAY_PUBLIC_DOMAIN automatically. */
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto');
 const { Pool, types } = require('pg');
+const lib = require('./lib');
 types.setTypeParser(20, Number);                       // BIGINT -> number
-const env = process.env, CUR = env.CURRENCY || 'UZS', PORT = env.PORT || 3000;
-const pool = new Pool({ connectionString: env.DATABASE_URL, ssl: env.DATABASE_URL && !/localhost|\.internal/.test(env.DATABASE_URL) ? { rejectUnauthorized: false } : false });
+const env = process.env, CUR = env.CURRENCY || '$', PORT = env.PORT || 3000;
+const pool = new Pool({ max: 10, idleTimeoutMillis: 30000, connectionTimeoutMillis: 8000, connectionString: env.DATABASE_URL, ssl: env.DATABASE_URL && !/localhost|\.internal/.test(env.DATABASE_URL) ? { rejectUnauthorized: false } : false });
 const q = (s, p = []) => pool.query(s, p);
+const ev = (oid, kind, actor = '', detail = '', c = pool) => c.query('INSERT INTO order_events(order_id,kind,actor,detail,at) VALUES($1,$2,$3,$4,$5)', [oid, kind, actor, String(detail).slice(0, 300), Date.now()]);
 const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
 
-async function init() {
-  await q(`CREATE TABLE IF NOT EXISTS products(id SERIAL PRIMARY KEY,name TEXT NOT NULL,category TEXT NOT NULL,price DOUBLE PRECISION NOT NULL,description TEXT DEFAULT '',tag TEXT DEFAULT '',image TEXT DEFAULT '',rating DOUBLE PRECISION,reviews INTEGER,offer INTEGER DEFAULT 0,large_add DOUBLE PRECISION DEFAULT 0,xl_add DOUBLE PRECISION DEFAULT 0,cheese_add DOUBLE PRECISION DEFAULT 0,patty_add DOUBLE PRECISION DEFAULT 0,bacon_add DOUBLE PRECISION DEFAULT 0,active INTEGER DEFAULT 1)`);
-  await q(`CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,name TEXT,phone TEXT,address TEXT,note TEXT,items TEXT,total DOUBLE PRECISION,status TEXT DEFAULT 'pending',created_at BIGINT,decided_at BIGINT)`);
-  await q(`CREATE TABLE IF NOT EXISTS subscribers(chat_id BIGINT PRIMARY KEY,name TEXT,created_at BIGINT,blocked INTEGER DEFAULT 0)`);
-  await q(`CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT)`);
-  await q(`CREATE TABLE IF NOT EXISTS promos(code TEXT PRIMARY KEY,percent DOUBLE PRECISION NOT NULL,active INTEGER DEFAULT 1)`);
-  await q(`CREATE TABLE IF NOT EXISTS reviews(id SERIAL PRIMARY KEY,order_id TEXT UNIQUE,name TEXT,rating INTEGER,text TEXT,created_at BIGINT)`);
-  await q(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_fee DOUBLE PRECISION DEFAULT 0, ADD COLUMN IF NOT EXISTS discount DOUBLE PRECISION DEFAULT 0, ADD COLUMN IF NOT EXISTS promo TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS payment TEXT DEFAULT 'cash', ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS stage TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS stage_at BIGINT, ADD COLUMN IF NOT EXISTS eta TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS courier TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS courier_phone TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS tg_id BIGINT`);
-  if (!(await q('SELECT COUNT(*) n FROM products')).rows[0].n) await seed();
+async function baseline(c) {
+  await c.query(`CREATE TABLE IF NOT EXISTS products(id SERIAL PRIMARY KEY,name TEXT NOT NULL,category TEXT NOT NULL,price DOUBLE PRECISION NOT NULL,description TEXT DEFAULT '',tag TEXT DEFAULT '',image TEXT DEFAULT '',rating DOUBLE PRECISION,reviews INTEGER,offer INTEGER DEFAULT 0,large_add DOUBLE PRECISION DEFAULT 0,xl_add DOUBLE PRECISION DEFAULT 0,cheese_add DOUBLE PRECISION DEFAULT 0,patty_add DOUBLE PRECISION DEFAULT 0,bacon_add DOUBLE PRECISION DEFAULT 0,active INTEGER DEFAULT 1)`);
+  await c.query(`CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,name TEXT,phone TEXT,address TEXT,note TEXT,items TEXT,total DOUBLE PRECISION,status TEXT DEFAULT 'pending',created_at BIGINT,decided_at BIGINT)`);
+  await c.query(`CREATE TABLE IF NOT EXISTS subscribers(chat_id BIGINT PRIMARY KEY,name TEXT,created_at BIGINT,blocked INTEGER DEFAULT 0)`);
+  await c.query(`CREATE TABLE IF NOT EXISTS staff(id SERIAL PRIMARY KEY,role TEXT,login TEXT UNIQUE,salt TEXT,pass TEXT,name TEXT,phone TEXT,note TEXT,photo TEXT DEFAULT '',status TEXT DEFAULT 'pending',online INTEGER DEFAULT 0,lat DOUBLE PRECISION,lng DOUBLE PRECISION,loc_at BIGINT,created_at BIGINT)`);
+  await c.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS courier_id INTEGER`);
+  await c.query(`CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY,v TEXT)`);
+  await c.query(`CREATE TABLE IF NOT EXISTS promos(code TEXT PRIMARY KEY,percent DOUBLE PRECISION NOT NULL,active INTEGER DEFAULT 1)`);
+  await c.query(`CREATE TABLE IF NOT EXISTS reviews(id SERIAL PRIMARY KEY,order_id TEXT UNIQUE,name TEXT,rating INTEGER,text TEXT,created_at BIGINT)`);
+  await c.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_fee DOUBLE PRECISION DEFAULT 0, ADD COLUMN IF NOT EXISTS discount DOUBLE PRECISION DEFAULT 0, ADD COLUMN IF NOT EXISTS promo TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS payment TEXT DEFAULT 'cash', ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS stage TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS stage_at BIGINT, ADD COLUMN IF NOT EXISTS eta TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS courier TEXT DEFAULT '', ADD COLUMN IF NOT EXISTS courier_phone TEXT DEFAULT ''`);
 }
+
+const log = (level, msg, extra = {}) => console[level === 'error' ? 'error' : 'log'](JSON.stringify({ t: new Date().toISOString(), level, msg, ...extra }));
+const MIGRATIONS = [
+  { v: 1, name: 'baseline', run: baseline },
+  { v: 2, name: 'tracking_idempotency_events', run: async c => {
+    await c.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS track_token TEXT, ADD COLUMN IF NOT EXISTS idem_key TEXT, ADD COLUMN IF NOT EXISTS cancelled_at BIGINT, ADD COLUMN IF NOT EXISTS cancel_reason TEXT DEFAULT ''`);
+    await c.query(`UPDATE orders SET track_token = replace(gen_random_uuid()::text,'-','') || replace(gen_random_uuid()::text,'-','') WHERE track_token IS NULL`);
+    await c.query(`CREATE UNIQUE INDEX IF NOT EXISTS orders_track_token_uq ON orders(track_token)`);
+    await c.query(`CREATE UNIQUE INDEX IF NOT EXISTS orders_idem_uq ON orders(idem_key) WHERE idem_key IS NOT NULL`);
+    await c.query(`CREATE TABLE IF NOT EXISTS order_events(id BIGSERIAL PRIMARY KEY,order_id TEXT NOT NULL,kind TEXT NOT NULL,actor TEXT DEFAULT '',detail TEXT DEFAULT '',at BIGINT NOT NULL)`);
+    await c.query(`CREATE INDEX IF NOT EXISTS order_events_order_idx ON order_events(order_id,at)`);
+    await c.query(`CREATE INDEX IF NOT EXISTS orders_status_stage_idx ON orders(status,stage)`);
+    await c.query(`CREATE INDEX IF NOT EXISTS orders_created_idx ON orders(created_at DESC)`);
+  } },
+];
+async function migrate() {                               // versiyali migratsiya + advisory lock (ikki nusxa bir vaqtda ishlamasin)
+  const c = await pool.connect();
+  try {
+    await c.query('SELECT pg_advisory_lock(727001)');
+    await c.query('CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY,name TEXT,applied_at BIGINT)');
+    const done = new Set((await c.query('SELECT version FROM schema_migrations')).rows.map(r => r.version));
+    for (const m of MIGRATIONS) {
+      if (done.has(m.v)) continue;
+      await c.query('BEGIN');
+      try { await m.run(c); await c.query('INSERT INTO schema_migrations(version,name,applied_at) VALUES($1,$2,$3)', [m.v, m.name, Date.now()]); await c.query('COMMIT'); log('info', 'migration applied', { v: m.v, name: m.name }); }
+      catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; }
+    }
+  } finally { await c.query('SELECT pg_advisory_unlock(727001)').catch(() => {}); c.release(); }
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let ready = false, shuttingDown = false;
 
 /* ---- auth ---- */
 const hmac = m => crypto.createHmac('sha256', (env.ADMIN_PASSWORD || '') + '|nano').update(m).digest('hex');
@@ -29,12 +63,13 @@ const isAdmin = req => { const [e, s] = (req.headers.authorization || '').replac
 /* ---- telegram ---- */
 const tg = (method, body) => fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(r => r.json()).catch(() => ({}));
 function orderText(o) {
-  const items = JSON.parse(o.items).map(i => `• ${esc(i.name)} × ${i.qty} = ${fm(i.unit * i.qty)}`).join('\n');
-  return `<b>Order #${o.id}</b>\n${items}\n\n<b>Total: ${fm(+o.total)}</b>\n👤 ${esc(o.name)}\n📞 ${esc(o.phone)}\n📍 ${esc(o.address)}${o.lat ? `\n🗺 https://maps.google.com/?q=${o.lat},${o.lng}` : ''}\n💳 ${o.payment === 'card' ? 'Karta' : 'Naqd'}${+o.delivery_fee ? `\n🚚 ${fm(+o.delivery_fee)}` : ''}${+o.discount ? `\n🏷 -${fm(+o.discount)} (${esc(o.promo)})` : ''}${o.note ? `\n💬 ${esc(o.note)}` : ''}`;
+  const items = JSON.parse(o.items).map(i => `• ${esc(i.name)} × ${i.qty} = ${CUR}${(i.unit * i.qty).toFixed(2)}`).join('\n');
+  return `<b>Order #${o.id}</b>\n${items}\n\n<b>Total: ${CUR}${(+o.total).toFixed(2)}</b>\n👤 ${esc(o.name)}\n📞 ${esc(o.phone)}\n📍 ${esc(o.address)}${o.lat ? `\n🗺 https://maps.google.com/?q=${o.lat},${o.lng}` : ''}\n💳 ${o.payment === 'card' ? 'Karta' : 'Naqd'}${+o.delivery_fee ? `\n🚚 ${CUR}${(+o.delivery_fee).toFixed(2)}` : ''}${+o.discount ? `\n🏷 -${CUR}${(+o.discount).toFixed(2)} (${esc(o.promo)})` : ''}${o.note ? `\n💬 ${esc(o.note)}` : ''}`;
 }
 async function decide(id, status) {
   const r = await q(`UPDATE orders SET status=$1,decided_at=$2,stage=CASE WHEN $1::text='approved' THEN 'confirmed' ELSE '' END,stage_at=$2 WHERE id=$3 AND status='pending'`, [status, Date.now(), id]);
   if (!r.rowCount) return false;                         // already decided -> never send twice
+  await ev(id, 'status:' + status, 'admin');
   if (status === 'approved') {
     const o = (await q('SELECT * FROM orders WHERE id=$1', [id])).rows[0];
     const g = await tg('sendMessage', { chat_id: env.GROUP_CHAT_ID, text: '✅ ' + orderText(o), parse_mode: 'HTML' });
@@ -43,7 +78,6 @@ async function decide(id, status) {
       await tg('sendMessage', { chat_id: env.ADMIN_CHAT_ID, text: `⚠️ #${id} guruhga yuborilmadi: ${g.description || 'noma‘lum xato'}\nGROUP_CHAT_ID: ${env.GROUP_CHAT_ID}` });
     }
   }
-  notify(id, status === 'approved' ? `✅ Buyurtma #${id} tasdiqlandi. Tez orada tayyorlaymiz!` : `❌ Buyurtma #${id} rad etildi. Savollar bo‘lsa biz bilan bog‘laning.`).catch(() => {});
   return true;
 }
 const appUrl = () => env.PUBLIC_URL || (env.RAILWAY_PUBLIC_DOMAIN && 'https://' + env.RAILWAY_PUBLIC_DOMAIN) || '';
@@ -60,9 +94,20 @@ async function broadcast(b) {
   }
   await tg('sendMessage', { chat_id: env.ADMIN_CHAT_ID, text: `📣 Xabar yuborildi: ${ok} ta yetib bordi, ${fail} ta bormadi.` });
 }
+const pw = (p, salt) => crypto.scryptSync(String(p), salt, 32).toString('hex');
+const sTok = r => { const m = r.id + '.' + (Date.now() + 30 * 864e5); return m + '.' + hmac('staff|' + m); };
+async function staffAuth(req, role) {
+  const [id, e, sig] = (req.headers.authorization || '').replace('Bearer ', '').split('.');
+  if (!id || !e || !sig || +e < Date.now() || !same(sig, hmac('staff|' + id + '.' + e))) return null;
+  const r = (await q('SELECT * FROM staff WHERE id=$1', [+id])).rows[0];
+  return r && r.status === 'active' && (!role || r.role === role) ? r : null;
+}
+const pub = r => ({ id: r.id, role: r.role, login: r.login, name: r.name, phone: r.phone, photo: r.photo, online: r.online, lat: r.lat, lng: r.lng, status: r.status });
+const tries = new Map();
+const tooMany = ip => { const t = tries.get(ip) || { n: 0, t: Date.now() }; if (Date.now() - t.t > 6e5) { t.n = 0; t.t = Date.now(); } t.n++; tries.set(ip, t); return t.n > 15; };
 const WELCOME = 'Yumshoq bulochka, sershira kotlet va erigan pishloq. Bir tishlam, va to‘xtash qiyin.' + '\n\n' + 'Menyuni oching va sevimli burgeringizni tanlang.';
 const WELCOME_PHOTO = 'https://images.unsplash.com/photo-1542574271-7f3b92e6c821?fm=jpg&q=80&w=1280&auto=format&fit=crop';  // Unsplash License (free to use)
-const SET_KEYS = ['name', 'address', 'phone', 'hours', 'lat', 'lng', 'fee', 'free_over', 'auto', 'closed', 'card', 'card_holder', 'tg'];
+const SET_KEYS = ['open', 'min_order', 'notice', 'name', 'address', 'phone', 'hours', 'lat', 'lng', 'fee', 'free_over', 'card', 'card_holder', 'tg'];
 const getSet = async () => Object.fromEntries((await q('SELECT k,v FROM settings')).rows.map(r => [r.k, r.v]));
 const SEED = [
   ['Burgerlar','Chicken Burger','burger1','Tovuq kotleti, tuzlangan bodring, pomidor va sous.'],
@@ -87,14 +132,6 @@ async function seed() {                                  // narxlar 0: admin o'z
 }
 const unit = (p, i) => p.price + (i.size === 'Large' ? p.large_add : i.size === 'X Large' ? p.xl_add : 0) + (i.cheese ? p.cheese_add : 0) + (i.patty ? p.patty_add : 0) + (i.bacon ? p.bacon_add : 0);
 
-const fm = n => CUR === '$' ? '$' + (+n).toFixed(2) : Math.round(n).toLocaleString('ru-RU') + ' ' + CUR;
-/* Telegram initData tekshiruvi (imzo) */
-const tgUser = req => { const raw = req.headers['x-tg-init']; if (!raw || !env.BOT_TOKEN) return null; try { const p = new URLSearchParams(raw), h = p.get('hash'); p.delete('hash'); const dcs = [...p.entries()].map(([k, v]) => k + '=' + v).sort().join('\n'); const key = crypto.createHmac('sha256', 'WebAppData').update(env.BOT_TOKEN).digest(); if (!h || !same(crypto.createHmac('sha256', key).update(dcs).digest('hex'), h)) return null; if (Date.now() / 1000 - +p.get('auth_date') > 7 * 86400) return null; return JSON.parse(p.get('user')); } catch { return null; } };
-/* oddiy rate-limit (IP bo'yicha) */
-const hits = new Map();
-const limited = (req, key, max, ms) => { const k = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim() + key, now = Date.now(), a = (hits.get(k) || []).filter(t => now - t < ms); a.push(now); hits.set(k, a); if (hits.size > 5000) hits.clear(); return a.length > max; };
-/* mijozga Telegramdan xabar */
-const notify = async (id, text) => { const o = (await q('SELECT tg_id FROM orders WHERE id=$1', [id])).rows[0]; if (o && o.tg_id) await tg('sendMessage', { chat_id: o.tg_id, text }); };
 /* ---- http ---- */
 const readBody = req => new Promise((ok, no) => { let b = ''; req.on('data', c => { b += c; if (b.length > 2e5) { req.destroy(); no(new Error('big')); } }); req.on('end', () => { try { ok(b ? JSON.parse(b) : {}); } catch (e) { no(e); } }); });
 const send = (res, d, s = 200) => { res.writeHead(s, { 'content-type': 'application/json' }); res.end(JSON.stringify(d)); };
@@ -107,21 +144,17 @@ async function api(req, res, u) {
     return send(res, { products: (await q('SELECT * FROM products WHERE active=1 ORDER BY id')).rows, currency: CUR, settings: await getSet(), rev: { avg: Math.round(rv.avg * 10) / 10, count: rv.n } });
   }
   if (p === '/api/promo' && M === 'POST') {
-    if (limited(req, 'p', 20, 600000)) return send(res, { error: 'rate' }, 429);
     const b = await readBody(req), r = (await q('SELECT code,percent FROM promos WHERE code=$1 AND active=1', [String(b.code || '').trim().toUpperCase()])).rows[0];
     return r ? send(res, r) : send(res, { error: 'not found' }, 404);
   }
   if (p === '/api/reviews') return send(res, { list: (await q('SELECT name,rating,text,created_at FROM reviews ORDER BY id DESC LIMIT 30')).rows });
   if (p === '/api/review' && M === 'POST') {
-    const b = await readBody(req), o = (await q(`SELECT name FROM orders WHERE id=$1 AND status='approved'`, [String(b.order || '')])).rows[0];
+    const b = await readBody(req), o = (await q(`SELECT id,name FROM orders WHERE track_token=$1 AND stage='delivered'`, [String(b.token || '')])).rows[0];
     if (!o) return send(res, { error: 'order' }, 400);
-    const r = await q('INSERT INTO reviews(order_id,name,rating,text,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT (order_id) DO NOTHING', [b.order, o.name, Math.min(5, Math.max(1, Math.floor(+b.rating || 5))), String(b.text || '').slice(0, 300), Date.now()]);
+    const r = await q('INSERT INTO reviews(order_id,name,rating,text,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT (order_id) DO NOTHING', [o.id, o.name, Math.min(5, Math.max(1, Math.floor(+b.rating || 5))), String(b.text || '').slice(0, 300), Date.now()]);
     return send(res, { ok: !!r.rowCount }, r.rowCount ? 200 : 409);
   }
   if (p === '/api/order' && M === 'POST') {
-    if (limited(req, 'o', 8, 600000)) return send(res, { error: 'rate' }, 429);
-    const tu = tgUser(req); if (env.REQUIRE_TG === '1' && !tu) return send(res, { error: 'telegram' }, 403);
-    if ((await getSet()).closed === '1') return send(res, { error: 'closed' }, 403);
     const b = await readBody(req);
     const name = String(b.name || '').trim().slice(0, 80), phone = String(b.phone || '').trim().slice(0, 30), address = String(b.address || '').trim().slice(0, 300);
     if (!name || phone.replace(/\D/g, '').length < 7 || !address || !Array.isArray(b.items) || !b.items.length || b.items.length > 40) return send(res, { error: 'invalid' }, 400);
@@ -134,19 +167,44 @@ async function api(req, res, u) {
       it.unit = unit(pr, it); total += it.unit * qty; items.push(it);
     }
     const set = await getSet(); let discount = 0, promo = '';
+    if (set.open === '0') return send(res, { error: 'closed' }, 423);
+    if (+set.min_order > 0 && total < +set.min_order) return send(res, { error: 'min_order' }, 400);
     if (b.promo) { const pr = (await q('SELECT code,percent FROM promos WHERE code=$1 AND active=1', [String(b.promo).trim().toUpperCase()])).rows[0]; if (pr) { discount = total * pr.percent / 100; promo = pr.code; } }
     const fee = (+set.free_over > 0 && total - discount >= +set.free_over) ? 0 : (+set.fee || 0);
     total = total - discount + fee;
     const lat = Number.isFinite(+b.lat) && b.lat !== '' && b.lat != null ? +b.lat : null, lng = lat != null && Number.isFinite(+b.lng) ? +b.lng : null;
     const o = { id: crypto.randomUUID().slice(0, 8).toUpperCase(), name, phone, address, note: String(b.note || '').slice(0, 300), items: JSON.stringify(items), total, delivery_fee: fee, discount, promo, payment: b.payment === 'card' ? 'card' : 'cash', lat, lng, created_at: Date.now() };
-    await q('INSERT INTO orders(id,name,phone,address,note,items,total,created_at,delivery_fee,discount,promo,payment,lat,lng,tg_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)', [o.id, o.name, o.phone, o.address, o.note, o.items, o.total, o.created_at, o.delivery_fee, o.discount, o.promo, o.payment, o.lat, o.lng, tu ? tu.id : null]);
+    const idem = String(req.headers['idempotency-key'] || '').trim().slice(0, 80) || null;
+    const seen = idem && (await q('SELECT id,track_token,total FROM orders WHERE idem_key=$1', [idem])).rows[0];
+    if (seen) return send(res, { id: seen.id, token: seen.track_token, total: seen.total, duplicate: true });
+    const dup = (await q(`SELECT id,track_token,total FROM orders WHERE phone=$1 AND items=$2 AND total=$3 AND created_at>$4 AND status<>'cancelled' LIMIT 1`, [o.phone, o.items, o.total, Date.now() - 60e3])).rows[0];
+    if (dup) return send(res, { id: dup.id, token: dup.track_token, total: dup.total, duplicate: true });
+    const token = lib.newToken(), cx = await pool.connect();
+    try {
+      await cx.query('BEGIN');
+      await cx.query('INSERT INTO orders(id,name,phone,address,note,items,total,created_at,delivery_fee,discount,promo,payment,lat,lng,track_token,idem_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)', [o.id, o.name, o.phone, o.address, o.note, o.items, o.total, o.created_at, o.delivery_fee, o.discount, o.promo, o.payment, o.lat, o.lng, token, idem]);
+      await ev(o.id, 'created', 'customer', '', cx);
+      await cx.query('COMMIT');
+    } catch (e) {
+      await cx.query('ROLLBACK').catch(() => {});
+      if (e.code === '23505' && idem) { const x = (await q('SELECT id,track_token,total FROM orders WHERE idem_key=$1', [idem])).rows[0]; if (x) return send(res, { id: x.id, token: x.track_token, total: x.total, duplicate: true }); }
+      throw e;
+    } finally { cx.release(); }
     await tg('sendMessage', { chat_id: env.ADMIN_CHAT_ID, text: '🆕 ' + orderText(o), parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: '✅ Tasdiqlash', callback_data: 'ok:' + o.id }, { text: '❌ Rad etish', callback_data: 'no:' + o.id }]] } });
-    if (set.auto === '1') await decide(o.id, 'approved');   // avto-tasdiqlash
-    return send(res, { id: o.id, total });
+    return send(res, { id: o.id, token, total });
+  }
+  if (p === '/api/order/cancel' && M === 'POST') {
+    const b = await readBody(req);
+    const r = await q(`UPDATE orders SET status='cancelled',cancelled_at=$1,cancel_reason=$2 WHERE track_token=$3 AND status='pending' RETURNING id`, [Date.now(), String(b.reason || 'mijoz bekor qildi').slice(0, 200), String(b.token || '')]);
+    if (!r.rowCount) return send(res, { error: 'not cancellable' }, 409);            // tasdiqlangan buyurtmani mijoz o'zi bekor qila olmaydi
+    await ev(r.rows[0].id, 'cancelled', 'customer', String(b.reason || ''));
+    await tg('sendMessage', { chat_id: env.ADMIN_CHAT_ID, text: `Buyurtma #${r.rows[0].id} mijoz tomonidan bekor qilindi` });
+    return send(res, { ok: true });
   }
   if (p === '/api/order' && M === 'GET') {
-    const ids = (u.searchParams.get('id') || '').split(',').slice(0, 30);
-    return send(res, (await q('SELECT id,status,stage,stage_at,eta,courier,courier_phone,total,delivery_fee,discount,created_at,items FROM orders WHERE id = ANY($1)', [ids])).rows);
+    const ids = (u.searchParams.get('t') || '').split(',').filter(x => x.length >= 20 && x.length <= 80).slice(0, 30);
+    if (!ids.length) return send(res, []);
+    return send(res, (await q(`SELECT o.id,o.status,o.stage,o.stage_at,o.eta,o.courier,o.courier_phone,o.total,o.delivery_fee,o.discount,o.created_at,o.items,o.lat,o.lng,s.lat clat,s.lng clng,s.photo cphoto FROM orders o LEFT JOIN staff s ON s.id=o.courier_id AND o.stage='delivering' WHERE o.track_token = ANY($1)`, [ids])).rows);
   }
   if (p.startsWith('/api/tg/')) {
     if (!env.WEBHOOK_SECRET || !same(p.slice(8), env.WEBHOOK_SECRET)) return send(res, {}, 403);
@@ -164,14 +222,84 @@ async function api(req, res, u) {
     if (!cb) return send(res, { ok: true });
     if (String(cb.from.id) !== String(env.ADMIN_CHAT_ID)) { await tg('answerCallbackQuery', { callback_query_id: cb.id, text: 'Ruxsat yo‘q' }); return send(res, { ok: true }); }
     const [act, id] = String(cb.data).split(':');
+    if (act === 'sa' || act === 'sr') {
+      await q('UPDATE staff SET status=$1 WHERE id=$2', [act === 'sa' ? 'active' : 'blocked', +id]);
+      await tg('answerCallbackQuery', { callback_query_id: cb.id, text: 'Saqlandi' });
+      await tg('editMessageReplyMarkup', { chat_id: cb.message.chat.id, message_id: cb.message.message_id, reply_markup: { inline_keyboard: [[{ text: act === 'sa' ? 'Tasdiqlandi' : 'Rad etildi', callback_data: 'x' }]] } });
+      return send(res, { ok: true });
+    }
     if (act !== 'ok' && act !== 'no') return send(res, { ok: true });
     const done = await decide(id, act === 'ok' ? 'approved' : 'rejected');
     await tg('answerCallbackQuery', { callback_query_id: cb.id, text: done ? 'Saqlandi' : 'Allaqachon hal qilingan' });
     if (done) await tg('editMessageReplyMarkup', { chat_id: cb.message.chat.id, message_id: cb.message.message_id, reply_markup: { inline_keyboard: [[{ text: act === 'ok' ? '✅ Tasdiqlandi' : '❌ Rad etildi', callback_data: 'x' }]] } });
     return send(res, { ok: true });
   }
+  if (p === '/api/staff/register' && M === 'POST') {
+    const b = await readBody(req), role = b.role === 'cook' ? 'cook' : 'courier', login = String(b.login || '').trim().toLowerCase();
+    const name = String(b.name || '').trim().slice(0, 60), phone = String(b.phone || '').trim().slice(0, 30), note = String(b.note || '').trim().slice(0, 300);
+    if (!/^[a-z0-9_.]{3,30}$/.test(login) || String(b.password || '').length < 6 || !name || phone.replace(/\D/g, '').length < 7) return send(res, { error: 'invalid' }, 400);
+    if ((await q('SELECT 1 FROM staff WHERE login=$1', [login])).rowCount) return send(res, { error: 'taken' }, 409);
+    const salt = crypto.randomBytes(8).toString('hex');
+    const r = await q(`INSERT INTO staff(role,login,salt,pass,name,phone,note,status,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,'pending',$8) RETURNING id`, [role, login, salt, pw(b.password, salt), name, phone, note, Date.now()]);
+    await tg('sendMessage', { chat_id: env.ADMIN_CHAT_ID, text: `Yangi ${role === 'cook' ? 'oshpaz' : 'kuryer'} arizasi\n${esc(name)}\n${esc(phone)}${note ? '\n' + esc(note) : ''}`, parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: 'Tasdiqlash', callback_data: 'sa:' + r.rows[0].id }, { text: 'Rad etish', callback_data: 'sr:' + r.rows[0].id }]] } });
+    return send(res, { ok: true });
+  }
+  if (p === '/api/staff/login' && M === 'POST') {
+    if (tooMany(req.socket.remoteAddress)) return send(res, { error: 'many' }, 429);
+    const b = await readBody(req), r = (await q('SELECT * FROM staff WHERE login=$1', [String(b.login || '').trim().toLowerCase()])).rows[0];
+    if (!r || !same(pw(b.password || '', r.salt), r.pass)) return send(res, { error: 'wrong' }, 401);
+    if (r.status !== 'active') return send(res, { error: r.status }, 403);
+    return send(res, { token: sTok(r), me: pub(r) });
+  }
+  if (p.startsWith('/api/staff/') || p.startsWith('/api/courier/') || p.startsWith('/api/cook/')) {
+    const me = await staffAuth(req, p.startsWith('/api/courier/') ? 'courier' : p.startsWith('/api/cook/') ? 'cook' : null);
+    if (!me) return send(res, { error: 'unauthorized' }, 401);
+    if (p === '/api/staff/me') return send(res, pub(me));
+    if (p === '/api/staff/profile' && M === 'POST') {
+      const b = await readBody(req);
+      if (String(b.photo || '').length > 150000) return send(res, { error: 'image too big' }, 400);
+      await q('UPDATE staff SET photo=COALESCE($1,photo),name=COALESCE(NULLIF($2,\'\'),name),phone=COALESCE(NULLIF($3,\'\'),phone) WHERE id=$4', [b.photo == null ? null : String(b.photo), String(b.name || '').slice(0, 60), String(b.phone || '').slice(0, 30), me.id]);
+      return send(res, { ok: true });
+    }
+    if (p === '/api/staff/loc' && M === 'POST') {
+      const b = await readBody(req);
+      if (!Number.isFinite(+b.lat) || !Number.isFinite(+b.lng)) return send(res, { error: 'bad' }, 400);
+      await q('UPDATE staff SET lat=$1,lng=$2,loc_at=$3 WHERE id=$4', [+b.lat, +b.lng, Date.now(), me.id]);
+      return send(res, { ok: true });
+    }
+    if (p === '/api/staff/online' && M === 'POST') { const b = await readBody(req); await q('UPDATE staff SET online=$1,lat=CASE WHEN $1=1 THEN lat ELSE NULL END,lng=CASE WHEN $1=1 THEN lng ELSE NULL END WHERE id=$2', [b.online ? 1 : 0, me.id]); return send(res, { ok: true }); }
+    if (p === '/api/courier/orders') {
+      const rows = (await q(`SELECT id,name,phone,address,note,items,total,payment,lat,lng,stage,courier_id,stage_at,created_at FROM orders WHERE status='approved' AND ((stage IN ('confirmed','preparing','ready') AND courier_id IS NULL) OR (courier_id=$1 AND stage='delivering'))`, [me.id])).rows;
+      const online = (await q(`SELECT COUNT(*) n FROM staff WHERE role='courier' AND status='active' AND online=1`)).rows[0].n, set = await getSet();
+      return send(res, { me: pub(me), online, rest: { lat: set.lat, lng: set.lng, address: set.address }, coming: rows.filter(r => r.stage !== 'ready' && !r.courier_id).length,
+        available: rows.filter(r => r.stage === 'ready' && !r.courier_id).map(({ name, phone, note, ...r }) => r), mine: rows.filter(r => r.courier_id === me.id) });
+    }
+    if (p === '/api/courier/claim' && M === 'POST') {
+      if (!me.online) return send(res, { error: 'offline' }, 409);
+      const b = await readBody(req);
+      const r = await q(`UPDATE orders SET courier_id=$1,stage='delivering',stage_at=$2,courier=$3,courier_phone=$4 WHERE id=$5 AND status='approved' AND stage='ready' AND courier_id IS NULL`, [me.id, Date.now(), me.name, me.phone, String(b.id)]);
+      if (r.rowCount) await ev(String(b.id), 'claimed', 'courier:' + me.id);
+      return r.rowCount ? send(res, { ok: true }) : send(res, { error: 'taken' }, 409);   // birinchi bosgan kuryer oladi
+    }
+    if (p === '/api/courier/done' && M === 'POST') {
+      const b = await readBody(req), r = await q(`UPDATE orders SET stage='delivered',stage_at=$1 WHERE id=$2 AND courier_id=$3 AND stage='delivering'`, [Date.now(), String(b.id), me.id]);
+      if (r.rowCount) await ev(String(b.id), 'delivered', 'courier:' + me.id);
+      return send(res, { ok: !!r.rowCount });
+    }
+    if (p === '/api/cook/orders') {
+      const rows = (await q(`SELECT id,items,note,stage,stage_at,created_at FROM orders WHERE status='approved' AND courier_id IS NULL AND stage IN ('confirmed','preparing','ready') ORDER BY created_at`)).rows;
+      return send(res, { me: pub(me), orders: rows });
+    }
+    if (p === '/api/cook/stage' && M === 'POST') {
+      const b = await readBody(req);
+      if (!['preparing', 'ready'].includes(b.stage)) return send(res, { error: 'bad' }, 400);
+      const r = await q(`UPDATE orders SET stage=$1::text,stage_at=$2 WHERE id=$3 AND status='approved' AND ((stage='confirmed') OR (stage='preparing' AND $1::text='ready'))`, [b.stage, Date.now(), String(b.id)]);
+      if (r.rowCount) await ev(String(b.id), 'stage:' + b.stage, 'cook:' + me.id);
+      return send(res, { ok: !!r.rowCount });
+    }
+    return send(res, { error: 'not found' }, 404);
+  }
   if (p === '/api/admin/login' && M === 'POST') {
-    if (limited(req, 'l', 10, 600000)) return send(res, { error: 'rate' }, 429);
     const { password } = await readBody(req);
     if (env.ADMIN_PASSWORD && same(String(password || ''), env.ADMIN_PASSWORD)) return send(res, { token: makeToken() });
     return send(res, { error: 'wrong password' }, 401);
@@ -207,9 +335,10 @@ async function api(req, res, u) {
       const b = await readBody(req);
       if (!['preparing', 'delivering', 'delivered'].includes(b.stage)) return send(res, { error: 'bad stage' }, 400);
       const r = await q(`UPDATE orders SET stage=$1,stage_at=$2,eta=COALESCE(NULLIF($3,''),eta),courier=COALESCE(NULLIF($4,''),courier),courier_phone=COALESCE(NULLIF($5,''),courier_phone) WHERE id=$6 AND status='approved'`, [b.stage, Date.now(), String(b.eta || '').slice(0, 20), String(b.courier || '').slice(0, 60), String(b.courier_phone || '').slice(0, 30), String(b.id)]);
-      if (r.rowCount) notify(String(b.id), { preparing: `👨‍🍳 #${b.id} tayyorlanmoqda`, delivering: `🚚 #${b.id} yo‘lda!${b.eta ? ' Taxminan ' + b.eta + ' daqiqa.' : ''}${b.courier ? ' Kuryer: ' + b.courier : ''}`, delivered: `🎉 #${b.id} yetkazildi. Yoqimli ishtaha! Ilovada baho qoldiring.` }[b.stage]).catch(() => {});
+      if (r.rowCount) await ev(String(b.id), 'stage:' + b.stage, 'admin');
       return send(res, { changed: r.rowCount });
     }
+    if (p === '/api/admin/order/events') return send(res, (await q('SELECT kind,actor,detail,at FROM order_events WHERE order_id=$1 ORDER BY at', [u.searchParams.get('id') || ''])).rows);
     if (p === '/api/admin/settings' && M === 'GET') return send(res, await getSet());
     if (p === '/api/admin/settings' && M === 'POST') {
       const b = await readBody(req);
@@ -224,6 +353,14 @@ async function api(req, res, u) {
       return send(res, { ok: true });
     }
     if (p === '/api/admin/promo' && M === 'DELETE') { await q('DELETE FROM promos WHERE code=$1', [u.searchParams.get('code')]); return send(res, { ok: true }); }
+    if (p === '/api/admin/staff' && M === 'GET') return send(res, (await q('SELECT id,role,login,name,phone,note,photo,status,online,lat,lng,loc_at,created_at FROM staff ORDER BY id DESC')).rows);
+    if (p === '/api/admin/staff/status' && M === 'POST') {
+      const b = await readBody(req);
+      if (!['active', 'blocked', 'pending'].includes(b.status)) return send(res, { error: 'bad' }, 400);
+      await q('UPDATE staff SET status=$1,online=CASE WHEN $1::text=\'active\' THEN online ELSE 0 END WHERE id=$2', [b.status, +b.id]);
+      return send(res, { ok: true });
+    }
+    if (p === '/api/admin/staff' && M === 'DELETE') { await q('DELETE FROM staff WHERE id=$1', [+u.searchParams.get('id')]); return send(res, { ok: true }); }
     if (p === '/api/admin/seed' && M === 'POST') return send(res, { added: await seed() });
     if (p === '/api/admin/dashboard') {
       const off = (+env.TZ_OFFSET_H || 5) * 36e5, dk = t => Math.floor((t + off) / 864e5), today = dk(Date.now());
@@ -255,13 +392,26 @@ async function api(req, res, u) {
   return send(res, { error: 'not found' }, 404);
 }
 
-http.createServer(async (req, res) => {
-  const u = new URL(req.url, 'http://x');
+const ipOf = req => (String(req.headers['x-forwarded-for'] || '').split(',').pop() || req.socket.remoteAddress || '').trim();
+const apiLimit = lib.makeLimiter(240, 60e3), orderLimit = lib.makeLimiter(8, 10 * 60e3), adminLimit = lib.makeLimiter(10, 10 * 60e3);
+const server = http.createServer(async (req, res) => {
+  const t0 = Date.now(), u = new URL(req.url, 'http://x');
+  for (const [k, v] of Object.entries(lib.SEC_HEADERS)) res.setHeader(k, v);
+  res.on('finish', () => { if (u.pathname.startsWith('/api/')) log('info', 'req', { m: req.method, p: u.pathname.startsWith('/api/tg/') ? '/api/tg/*' : u.pathname, s: res.statusCode, ms: Date.now() - t0 }); });
   try {
-    if (u.pathname.startsWith('/api/')) return await api(req, res, u);
+    if (u.pathname === '/healthz') return send(res, { ok: true });
+    if (u.pathname === '/readyz') { if (!ready || shuttingDown) return send(res, { ok: false }, 503); try { await q('SELECT 1'); return send(res, { ok: true }); } catch { return send(res, { ok: false }, 503); } }
+    if (u.pathname.startsWith('/api/')) {
+      const ip = ipOf(req);
+      if (apiLimit(ip)) return send(res, { error: 'rate limit' }, 429);
+      if (!ready) return send(res, { error: 'starting' }, 503);
+      if (req.method === 'POST' && u.pathname === '/api/order' && orderLimit(ip)) return send(res, { error: 'rate limit' }, 429);
+      if (u.pathname === '/api/admin/login' && adminLimit(ip)) return send(res, { error: 'rate limit' }, 429);
+      return await api(req, res, u);
+    }
     if (u.pathname.startsWith('/img/')) {
-      const n = path.basename(u.pathname), f = path.join(__dirname, 'public', 'img', n), ct = { '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' }[path.extname(n)];
-      if (!ct || !fs.existsSync(f)) { res.writeHead(404); return res.end(); }
+      const n = path.basename(u.pathname), f = [path.join(__dirname, 'public', 'img', n), path.join(__dirname, 'public', n)].find(x => fs.existsSync(x)) || '', ct = { '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp' }[path.extname(n)];
+      if (!ct || !f) { res.writeHead(404); return res.end(); }
       res.writeHead(200, { 'content-type': ct, 'cache-control': 'public, max-age=86400' });
       return fs.createReadStream(f).on('error', () => res.end()).pipe(res);
     }
@@ -271,13 +421,31 @@ http.createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'public, max-age=3600' });
       return fs.createReadStream(f).on('error', () => res.end()).pipe(res);
     }
+    if (['/staff', '/courier', '/kitchen'].includes(u.pathname)) {
+      const f = path.join(__dirname, 'public', 'staff.html');
+      if (!fs.existsSync(f)) { res.writeHead(404); return res.end('staff.html topilmadi'); }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      return fs.createReadStream(f).on('error', () => res.end()).pipe(res);
+    }
     if (!HTML) { res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }); return res.end('index.html topilmadi: repo ichida public/index.html bo\'lishi kerak'); }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     fs.createReadStream(HTML).on('error', () => res.end()).pipe(res);
-  } catch (e) { console.error(e); if (!res.headersSent) send(res, { error: 'server error' }, 500); }
-}).listen(PORT, async () => {
-  console.log('listening on', PORT);
-  try { await init(); } catch (e) { console.error('DB init failed', e.message); }
-  const dom = env.PUBLIC_URL || (env.RAILWAY_PUBLIC_DOMAIN && 'https://' + env.RAILWAY_PUBLIC_DOMAIN);
-  if (env.BOT_TOKEN && env.WEBHOOK_SECRET && dom) console.log('setWebhook:', JSON.stringify(await tg('setWebhook', { url: `${dom}/api/tg/${env.WEBHOOK_SECRET}` })));
+  } catch (e) { log('error', 'unhandled', { err: e.message, p: u.pathname }); if (!res.headersSent) send(res, { error: 'server error' }, 500); }
 });
+async function boot() {
+  for (;;) {                                             // DB/migratsiya bo'lmasa /readyz 503 qaytaradi, sog'lom deb ko'rsatmaydi
+    try { await migrate(); if (!(await q('SELECT COUNT(*) n FROM products')).rows[0].n) await seed(); ready = true; log('info', 'ready'); break; }
+    catch (e) { ready = false; log('error', 'startup failed', { err: e.message }); if (shuttingDown) return; await sleep(10000); }
+  }
+  const dom = env.PUBLIC_URL || (env.RAILWAY_PUBLIC_DOMAIN && 'https://' + env.RAILWAY_PUBLIC_DOMAIN);
+  if (env.BOT_TOKEN && env.WEBHOOK_SECRET && dom) log('info', 'setWebhook', { ok: !!(await tg('setWebhook', { url: `${dom}/api/tg/${env.WEBHOOK_SECRET}` })).ok });
+}
+function shutdown(sig) {
+  if (shuttingDown) return; shuttingDown = true; log('info', 'shutdown', { sig });
+  server.close(async () => { await pool.end().catch(() => {}); process.exit(0); });
+  setTimeout(() => process.exit(1), 10000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM')); process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('unhandledRejection', e => log('error', 'unhandledRejection', { err: String(e) }));
+if (process.argv.includes('--migrate')) migrate().then(() => { log('info', 'migrated'); return pool.end(); }).catch(e => { log('error', 'migrate failed', { err: e.message }); process.exit(1); });
+else server.listen(PORT, () => { log('info', 'listening', { port: PORT }); boot(); });
