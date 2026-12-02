@@ -64,4 +64,29 @@ async function extra(req, res) {
 const orig = http.createServer.bind(http);                  // server.js http.createServer ni chaqirganda extra API oldin tekshiriladi
 http.createServer = (...a) => { const h = a[a.length - 1]; if (typeof h !== 'function') return orig(...a); a[a.length - 1] = (req, res) => { extra(req, res).then(done => { if (!done) return h(req, res); }, () => h(req, res)); }; return orig(...a); };
 
+
+/* ---- Avto-tasdiqlash: yangi buyurtma darrov guruhga va oshpazga boradi (o'chirish: AUTO_APPROVE=0) ---- */
+const tg = (m, b) => fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${m}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) }).then(r => r.json()).catch(() => ({}));
+const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+const money = n => Math.round(+n || 0).toLocaleString('ru-RU') + ' ' + env.CURRENCY;
+function orderMsg(o) {
+  let it = []; try { it = JSON.parse(o.items); } catch {}
+  return `<b>Yangi buyurtma №${o.id}</b>\n${it.map(i => `• ${esc(i.name)} × ${i.qty} = ${money(i.unit * i.qty)}`).join('\n')}\n\n<b>Jami: ${money(o.total)}</b>\nMijoz: ${esc(o.name)}\nTel: ${esc(o.phone)}\nManzil: ${esc(o.address)}${o.lat ? `\nXarita: https://maps.google.com/?q=${o.lat},${o.lng}` : ''}\nTo‘lov: ${o.payment === 'card' ? 'Karta' : 'Naqd'}${o.note ? `\nIzoh: ${esc(o.note)}` : ''}`;
+}
+let busyAuto = false;
+async function autoApprove() {
+  if (busyAuto || env.AUTO_APPROVE === '0' || !env.DATABASE_URL || !env.BOT_TOKEN) return;
+  busyAuto = true;
+  try {
+    const now = Date.now();
+    const rows = (await db().query(`UPDATE orders SET status='approved',decided_at=$1,stage='confirmed',stage_at=$1 WHERE status='pending' AND created_at<$2 RETURNING *`, [now, now - 1500])).rows;
+    for (const o of rows) {
+      await db().query(`INSERT INTO order_events(order_id,kind,actor,detail,at) VALUES($1,'status:approved','auto','',$2)`, [o.id, now]).catch(() => {});
+      const g = await tg('sendMessage', { chat_id: env.GROUP_CHAT_ID, text: orderMsg(o), parse_mode: 'HTML' });
+      if (!g.ok) await tg('sendMessage', { chat_id: env.ADMIN_CHAT_ID, text: `Buyurtma №${o.id} guruhga yuborilmadi: ${g.description || 'xato'}\nGROUP_CHAT_ID: ${env.GROUP_CHAT_ID}` });
+    }
+  } catch (e) { /* jadval hali tayyor emas bo'lishi mumkin */ } finally { busyAuto = false; }
+}
+setTimeout(() => setInterval(autoApprove, 2000).unref(), 15000).unref();
+
 module.exports = { newToken, makeLimiter, SEC_HEADERS };
